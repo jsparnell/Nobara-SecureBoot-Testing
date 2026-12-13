@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+import hashlib
+import os
+import platform
+import re
+import subprocess
+from pathlib import Path
+
+# ANSI Colors
+GREEN = "\033[1;32m"
+RED = "\033[1;31m"
+BOLD = "\033[1m"
+RESET = "\033[0m"
+
+EXPECTED_EAC_SHA256 = "97:D9:BA:02:B5:50:05:36:05:8E:C8:F3:4D:4B:60:7C:AB:AF:81:FD:5D:8F:21:32:7E:35:E2:9D:15:86:3B:C2"
+EXPECTED_SB_SHA256  = "A3:6D:9C:67:6F:ED:15:D6:45:A3:D2:84:5F:CE:8B:73:AB:54:CC:2B:DF:33:BD:A4:37:05:F7:40:68:41:6A:2E"
+TAINT_UNSIGNED_BIT  = 1 << 13  # 8192 (Flag 'E')
+
+
+def read_sysfs(path: str) -> str:
+    """Safely read a single-line sysfs/procfs file."""
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def run_cmd(cmd: list[str]) -> str:
+    """Run a command without shell=True and return stdout."""
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return res.stdout.strip()
+    except OSError:
+        return ""
+
+
+def der_sha256(path: str) -> str:
+    """Calculate colon-separated uppercase SHA-256 fingerprint of a DER cert."""
+    try:
+        digest = hashlib.sha256(Path(path).read_bytes()).hexdigest().upper()
+        return ":".join(digest[i : i + 2] for i in range(0, len(digest), 2))
+    except OSError:
+        return ""
+
+
+def check_cert(path: str, expected: str) -> tuple[bool, str]:
+    actual = der_sha256(path)
+    if not actual:
+        return False, "cert missing"
+    if actual == expected:
+        return True, "SHA256 verified"
+    return False, f"mismatch: {actual[:17]}..."
+
+
+def check_unsigned_modules() -> tuple[bool, str]:
+    """Check kernel taint bit 13 (8192) and identify offending modules if any."""
+    raw = read_sysfs("/proc/sys/kernel/tainted")
+    if not raw.isdigit():
+        return False, "unavailable"
+
+    taint_val = int(raw)
+    if (taint_val & TAINT_UNSIGNED_BIT) == 0:
+        return True, f"none (taint={taint_val})"
+
+    # Find which loaded module(s) have the 'E' (unsigned) taint flag
+    unsigned_mods = []
+    mod_root = Path("/sys/module")
+    if mod_root.is_dir():
+        for mod_taint in mod_root.glob("*/taint"):
+            try:
+                if "E" in mod_taint.read_text():
+                    unsigned_mods.append(mod_taint.parent.name)
+            except OSError:
+                continue
+
+    if unsigned_mods:
+        return False, f"found: {', '.join(unsigned_mods)}"
+    return False, f"detected (taint={taint_val})"
+
+
+def main() -> None:
+    # 1. Gather system metrics
+    kernel = platform.release()
+    eac_ok = "eac" in kernel.lower()
+
+    sb_out = run_cmd(["mokutil", "--sb-state"])
+    sb_ok = "enabled" in sb_out.lower()
+
+    eac_cert_ok, eac_cert_detail = check_cert(
+        "/usr/share/nobara/eac/nobara-eac-ca.der", EXPECTED_EAC_SHA256
+    )
+    sb_cert_ok, sb_cert_detail = check_cert(
+        "/usr/share/nobara/eac/nobara-sb-ca.der", EXPECTED_SB_SHA256
+    )
+
+    sig_enf = read_sysfs("/sys/module/module/parameters/sig_enforce")
+    sig_ok = sig_enf == "Y"
+
+    unsigned_ok, unsigned_detail = check_unsigned_modules()
+
+    tpm_ver = read_sysfs("/sys/class/tpm/tpm0/tpm_version_major")
+    tpm_ok = tpm_ver == "2"
+
+    tpmrm_ok = os.path.exists("/dev/tpmrm0")
+
+    lockdown = read_sysfs("/sys/kernel/security/lockdown")
+    lock_ok = bool(re.search(r"\[(integrity|confidentiality)\]", lockdown))
+
+    iommu_dir = Path("/sys/kernel/iommu_groups")
+    iommu_count = len(list(iommu_dir.iterdir())) if iommu_dir.is_dir() else 0
+    iommu_ok = iommu_count > 0
+
+    iommu_tr = read_sysfs("/sys/kernel/iommu_groups/0/type")
+    iommu_tr_ok = iommu_tr.lower() == "dma-fq"
+
+    lsm = read_sysfs("/sys/kernel/security/lsm").split(",")
+    bpf_ok = "bpf" in lsm
+
+    # 2. Define table rows: (Check Name, Passed Bool, Details String)
+    rows = [
+        ("EAC Kernel",                          eac_ok,      "eac active" if eac_ok else f"running {kernel}"),
+        ("Secure Boot",                         sb_ok,       sb_out if sb_out else "unavailable"),
+        ("Nobara EAC Sig",                      eac_cert_ok, eac_cert_detail),
+        ("Nobara Secure Boot Sig",              sb_cert_ok,  sb_cert_detail),
+        ("Signature Enforcement",               sig_ok,      "enforced" if sig_ok else "not enforced"),
+        ("Unsigned Modules",                    unsigned_ok, unsigned_detail),
+        ("TPM 2.0",                             tpm_ok,      f"version {tpm_ver}" if tpm_ver else "not found"),
+        ("TPM 2.0 device recognized by kernel", tpmrm_ok,    "/dev/tpmrm0 present" if tpmrm_ok else "not found"),
+        ("Kernel Lockdown",                     lock_ok,     lockdown if lockdown else "unavailable"),
+        ("IOMMU Groups",                        iommu_ok,    f"{iommu_count} groups"),
+        ("IOMMU Translation",                   iommu_tr_ok, f"{iommu_tr} translation mode" if iommu_tr else "unavailable"),
+        ("BPF LSM",                             bpf_ok,      "bpf enabled" if bpf_ok else "bpf missing"),
+    ]
+
+    # 3. Render auto-sized table
+    w_check = max(len(r[0]) for r in rows)
+    w_detail = max(max(len(r[2]) for r in rows), len("Details"))
+
+    top = f"┌{'─' * (w_check + 2)}┬────────┬{'─' * (w_detail + 2)}┐"
+    mid = f"├{'─' * (w_check + 2)}┼────────┼{'─' * (w_detail + 2)}┤"
+    bot = f"└{'─' * (w_check + 2)}┴────────┴{'─' * (w_detail + 2)}┘"
+
+    print(top)
+    print(f"│ {BOLD}{'Security Check':<{w_check}}{RESET} │ {BOLD}{'Status':<6}{RESET} │ {BOLD}{'Details':<{w_detail}}{RESET} │")
+    print(mid)
+
+    for name, passed, detail in rows:
+        color = GREEN if passed else RED
+        status = "PASS" if passed else "FAIL"
+        print(f"│ {name:<{w_check}} │ {color}{status:<6}{RESET} │ {detail:<{w_detail}} │")
+
+    print(bot)
+
+
+if __name__ == "__main__":
+    main()
