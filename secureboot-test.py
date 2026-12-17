@@ -51,7 +51,7 @@ def check_cert(path: str, expected: str) -> tuple[bool, str]:
 def check_measured_boot() -> tuple[bool, str]:
     event_log = Path("/sys/kernel/security/tpm0/binary_bios_measurements")
     try:
-        size = event_log.stat().st_size
+        size = len(event_log.read_bytes())
     except PermissionError:
         return False, "requires root"
     except OSError:
@@ -59,6 +59,7 @@ def check_measured_boot() -> tuple[bool, str]:
     if size > 0:
         return True, f"event log ({size} bytes)"
     return False, "event log empty"
+
 
 
 def check_unsigned_modules() -> tuple[bool, str]:
