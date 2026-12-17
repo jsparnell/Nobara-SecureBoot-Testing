@@ -85,6 +85,30 @@ def check_unsigned_modules() -> tuple[bool, str]:
     return False, f"detected (taint={taint_val})"
 
 
+def check_iommu_default_domain() -> tuple[bool, str]:
+    cmdline = read_sysfs("/proc/cmdline")
+    pt_flags = [f for f in ("iommu=pt", "iommu.passthrough=1") if f in cmdline.split()]
+
+    log_out = run_cmd(["journalctl", "-k", "-o", "cat"])
+    if not log_out:
+        log_out = run_cmd(["dmesg"])
+
+    match = re.search(r"iommu:\s*Default domain type:\s*([^\r\n]+)", log_out, re.IGNORECASE)
+    if match:
+        domain_type = match.group(1).strip()
+        is_translated = domain_type.lower() != "passthrough" and not pt_flags
+        detail = f"{domain_type} ({', '.join(pt_flags)})" if pt_flags else domain_type
+        return is_translated, detail
+
+    if pt_flags:
+        return False, f"Passthrough forced ({', '.join(pt_flags)})"
+
+    if Path("/sys/kernel/iommu_groups").is_dir() and any(Path("/sys/kernel/iommu_groups").iterdir()):
+        return True, "Translated (no pt flag in cmdline)"
+
+    return False, "IOMMU inactive or log unavailable"
+
+
 def main() -> None:
     kernel = platform.release()
     eac_ok = "eac" in kernel.lower()
@@ -121,6 +145,8 @@ def main() -> None:
     iommu_count = len(list(iommu_dir.iterdir())) if iommu_dir.is_dir() else 0
     iommu_ok = iommu_count > 0
 
+    iommu_dom_ok, iommu_dom_detail = check_iommu_default_domain()
+
     group_types = set()
     if iommu_dir.is_dir():
         for mode_file in iommu_dir.glob("*/type"):
@@ -128,8 +154,20 @@ def main() -> None:
                 group_types.add(mode_file.read_text().strip().lower())
             except OSError:
                 continue
-    iommu_tr_ok = bool(group_types) and group_types.issubset({"dma", "dma-fq"})
-    iommu_tr_detail = f"{', '.join(sorted(group_types))} mode" if group_types else "unavailable"
+
+    translated_types = group_types & {"dma", "dma-fq"}
+    has_identity = "identity" in group_types
+
+    if not group_types:
+        iommu_tr_ok = False
+        iommu_tr_detail = "unavailable"
+    elif iommu_dom_ok and bool(translated_types):
+        iommu_tr_ok = True
+        base_modes = ", ".join(sorted(translated_types))
+        iommu_tr_detail = f"{base_modes} mode (+ hardware identity)" if has_identity else f"{base_modes} mode"
+    else:
+        iommu_tr_ok = False
+        iommu_tr_detail = f"{', '.join(sorted(group_types))} mode"
 
     lsm = read_sysfs("/sys/kernel/security/lsm").split(",")
     bpf_ok = "bpf" in lsm
@@ -147,6 +185,7 @@ def main() -> None:
         ("TPM 2.0 device recognized by kernel", tpmrm_ok,       "/dev/tpmrm0 present" if tpmrm_ok else "not found"),
         ("Kernel Lockdown",                     lock_ok,        lockdown if lockdown else "unavailable"),
         ("IOMMU Groups",                        iommu_ok,       f"{iommu_count} groups"),
+        ("IOMMU Default Domain",                iommu_dom_ok,   iommu_dom_detail),
         ("IOMMU Translation",                   iommu_tr_ok,    iommu_tr_detail),
         ("BPF LSM",                             bpf_ok,         "bpf enabled" if bpf_ok else "bpf missing"),
     ]
